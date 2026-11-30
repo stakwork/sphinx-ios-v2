@@ -70,6 +70,22 @@ final class AppContext: ObservableObject, @unchecked Sendable {
         }
     #endif
 
+    // Debounces the burst of CoreAudio `onDeviceUpdate` callbacks fired during a
+    // Bluetooth A2DP -> SCO/HFP profile switch (5-15 callbacks within ~100-200ms).
+    // Each callback previously spawned its own `Task { @MainActor }` that
+    // independently wrote to `AudioManager.shared.outputDevice` / `inputDevice`,
+    // each write reconfiguring LiveKit's audio engine and re-triggering its
+    // "call ended" cue. Cancelling and rescheduling this Task handle on every
+    // callback collapses the whole burst into a single update ~150ms after the
+    // last callback.
+    //
+    // `nonisolated(unsafe)` is required because this class is
+    // `@unchecked Sendable` (not actor-isolated) and CoreAudio delivers
+    // `onDeviceUpdate` on a background thread, so the cancel/reschedule happens
+    // off the main actor. It is a last-writer-wins operation on a Task handle,
+    // which is safe without additional locking.
+    nonisolated(unsafe) private var deviceUpdateDebounceTask: Task<Void, Never>?
+
     public init(store: ValueStore<Preferences>) {
         self.store = store
 
@@ -80,19 +96,21 @@ final class AppContext: ObservableObject, @unchecked Sendable {
         videoViewMirrored = store.value.videoViewMirrored
         connectionHistory = store.value.connectionHistory
 
-        AudioManager.shared.onDeviceUpdate = { [weak self] audioManager in
-            guard let self else { return }
-            // force UI update for outputDevice / inputDevice
-            let outputDevice = audioManager.outputDevice
-            let inputDevice = audioManager.inputDevice
-            Task { @MainActor [weak self] in
-                self?.outputDevice = outputDevice
-                self?.inputDevice = inputDevice
+        AudioManager.shared.onDeviceUpdate = { [weak self] _ in
+            // Cancel-and-reschedule debounce: collapses the whole Bluetooth SCO
+            // callback burst into a single UI update ~150ms after the last callback.
+            self?.deviceUpdateDebounceTask?.cancel()
+            self?.deviceUpdateDebounceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(150))
+                guard let self, !Task.isCancelled else { return }
+                self.outputDevice = AudioManager.shared.outputDevice
+                self.inputDevice  = AudioManager.shared.inputDevice
             }
         }
     }
 
     func cleanup() {
+        deviceUpdateDebounceTask?.cancel()
         AudioManager.shared.onDeviceUpdate = nil
     }
 }
